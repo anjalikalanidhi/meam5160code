@@ -1,4 +1,3 @@
-
 #include <Wire.h>
 #include <Adafruit_ADS1X15.h>
 #include "ESP32_fft.h"
@@ -7,16 +6,21 @@
 #define SCL_PIN 9
 
 #define FFT_N 512
-#define HOP_SIZE 16
-#define DECIM 20
 #define FFT_BINS (FFT_N / 2)
 
-#define SAMPLE_INTERVAL_US 1250  // Target: 800 samples/sec
+#define SAMPLE_INTERVAL_US 1250   // ADC poll period (800 Hz)
+#define DECIM 20                  // output rate = 1e6/(1250*20) = 40 Hz
+#define HOP_SIZE 16               // new frame every 16 output samples = 0.4 s
+
 #define SERIAL_BAUD 921600
-#define MAG_SCALE 100000.0f
+#define MAG_SCALE 100000.0f       // must match Python
+
+#define PACKET_BYTES (2 + 4 + FFT_N * 4 + FFT_BINS * 2)
 
 Adafruit_ADS1115 ads;
+
 float raw_packet[FFT_N];
+
 // Circular sample buffer
 float samples[FFT_N];
 uint32_t timestamps[FFT_N];
@@ -28,36 +32,55 @@ int writeIndex = 0;
 int samplesCollected = 0;
 int samplesSinceFFT = 0;
 
-uint32_t lastSampleUs = 0;
+uint32_t nextSampleUs = 0;
 
-// --------------------------------------------------
-// Capture one sample
-// --------------------------------------------------
+// Decimation accumulator
 float accum = 0;
 int accumCount = 0;
 
-void captureSample() {
-  int16_t raw = ads.readADC_SingleEnded(0);
-  accum += ads.computeVolts(raw);
+// Non-blocking transmit buffer
+uint8_t txBuf[PACKET_BYTES];
+size_t txLen = 0;
+size_t txPos = 0;
+
+// --------------------------------------------------
+// Push pending packet bytes out without blocking
+// --------------------------------------------------
+void pumpSerial() {
+  if (txPos >= txLen) return;
+
+  size_t room = Serial.availableForWrite();
+  if (room == 0) return;
+
+  size_t n = min(room, txLen - txPos);
+  Serial.write(txBuf + txPos, n);
+  txPos += n;
+}
+
+// --------------------------------------------------
+// Capture one sample (ADC runs in continuous mode)
+// --------------------------------------------------
+void captureSample(uint32_t now) {
+  accum += ads.computeVolts(ads.getLastConversionResults());
   if (++accumCount < DECIM) return;
 
   float voltage = accum / DECIM;
   accum = 0;
   accumCount = 0;
 
-  uint32_t timestamp = micros();
   samples[writeIndex] = voltage;
-  timestamps[writeIndex] = timestamp;
+  timestamps[writeIndex] = now;
   writeIndex = (writeIndex + 1) % FFT_N;
   if (samplesCollected < FFT_N) samplesCollected++;
   samplesSinceFFT++;
 }
 
 // --------------------------------------------------
-// Compute and transmit FFT
+// Compute FFT and queue packet for transmission
 // --------------------------------------------------
-
 void computeAndSendFFT() {
+
+  if (txPos < txLen) return;   // previous packet still draining
 
   // Copy circular buffer into chronological order
   for (int i = 0; i < FFT_N; i++) {
@@ -91,7 +114,7 @@ void computeAndSendFFT() {
   FFT.complexToMagnitude();
 
   // Convert magnitudes to unsigned 16-bit integers
-  // Scale factor: 10000 (0.0001 V resolution)
+  // Scale factor: MAG_SCALE (1e-5 V resolution)
   uint16_t magnitudes[FFT_BINS];
 
   for (int i = 0; i < FFT_BINS; i++) {
@@ -113,42 +136,30 @@ void computeAndSendFFT() {
   }
 
   // ----------------------------------------------
-  // Send binary packet to Python
+  // Build binary packet for Python
   //
   // Packet format:
-  // 2 bytes: synchronization marker (AA 55)
-  // 4 bytes: sample frequency (float)
+  // 2 bytes:   synchronization marker (AA 55)
+  // 4 bytes:   sample frequency (float)
+  // 2048 bytes: 512 float voltage samples
   // 512 bytes: 256 unsigned 16-bit magnitudes
   // ----------------------------------------------
 
-  // Synchronization marker
   const uint8_t sync[] = {0xAA, 0x55};
 
-  Serial.write(sync, 2);
+  uint8_t *p = txBuf;
+  memcpy(p, sync, 2);                        p += 2;
+  memcpy(p, &sampleFreq, 4);                 p += 4;
+  memcpy(p, raw_packet, sizeof(raw_packet)); p += sizeof(raw_packet);
+  memcpy(p, magnitudes, sizeof(magnitudes));
 
-  // Sampling frequency
-  Serial.write(
-      (uint8_t*)&sampleFreq,
-      sizeof(sampleFreq)
-  );
-
-  // Original voltage samples
-  Serial.write(
-      (uint8_t*)raw_packet,
-      sizeof(raw_packet)
-  );
-
-  // FFT magnitudes
-  Serial.write(
-      (uint8_t*)magnitudes,
-      sizeof(magnitudes)
-  );
+  txLen = PACKET_BYTES;
+  txPos = 0;
 }
 
 // --------------------------------------------------
 // Setup
 // --------------------------------------------------
-
 void setup() {
 
   Serial.begin(SERIAL_BAUD);
@@ -165,34 +176,38 @@ void setup() {
   ads.setGain(GAIN_ONE);
   ads.setDataRate(RATE_ADS1115_860SPS);
 
-  lastSampleUs = micros();
+  // Continuous conversion on A0
+  ads.startADCReading(ADS1X15_REG_CONFIG_MUX_SINGLE_0, true);
+
+  nextSampleUs = micros() + SAMPLE_INTERVAL_US;
 }
 
 // --------------------------------------------------
 // Continuous sampling and FFT
 // --------------------------------------------------
-
 void loop() {
 
   uint32_t now = micros();
 
-  // Maintain sampling interval
-  if ((uint32_t)(now - lastSampleUs) >= SAMPLE_INTERVAL_US) {
+  if ((int32_t)(now - nextSampleUs) >= 0) {
 
-    lastSampleUs = now;
+    // Fixed schedule, no drift
+    nextSampleUs += SAMPLE_INTERVAL_US;
 
-    captureSample();
+    // Fell behind (e.g. during the FFT): resync instead of bursting
+    if ((int32_t)(now - nextSampleUs) >= 0) {
+      nextSampleUs = now + SAMPLE_INTERVAL_US;
+    }
 
-    // Wait until the initial 512-sample buffer is full
-    if (samplesCollected == FFT_N) {
+    captureSample(now);
 
-      // Calculate FFT every 64 new samples
-      if (samplesSinceFFT >= HOP_SIZE) {
-
-        samplesSinceFFT = 0;
-
-        computeAndSendFFT();
-      }
+    // Wait until the initial 512-sample buffer is full,
+    // then compute an FFT every HOP_SIZE new samples
+    if (samplesCollected == FFT_N && samplesSinceFFT >= HOP_SIZE) {
+      samplesSinceFFT = 0;
+      computeAndSendFFT();
     }
   }
+
+  pumpSerial();
 }

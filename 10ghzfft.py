@@ -1,4 +1,3 @@
-
 import serial
 import numpy as np
 import matplotlib.pyplot as plt
@@ -15,31 +14,34 @@ BAUD_RATE = 921600
 FFT_N = 512
 FFT_BINS = FFT_N // 2
 
-MAG_SCALE = 10000.0
+# Must match the Arduino sketch
+MAG_SCALE = 100000.0
+HOP_SIZE = 16                      # new FFT frame every HOP_SIZE output samples
+SAMPLE_INTERVAL_US = 1250          # ADC poll period
+DECIM = 20                         # polls averaged per output sample
+
+# Nominal output rate: 1e6 / (1250 * 20) = 40 Hz
+NOMINAL_FS = 1e6 / (SAMPLE_INTERVAL_US * DECIM)
 
 # 10 GHz radar
 WAVELENGTH = 0.03
 
-# Fixed FFT axes
+# Fixed FFT axes (magnitudes are now correctly scaled, 10x smaller than before)
 FFT_X_MIN = 0
 FFT_X_MAX = 2
 
 FFT_Y_MIN = 0
-FFT_Y_MAX = 0.02
-
-# Fixed raw waveform axes
-WAVE_X_MIN = -20
-WAVE_X_MAX = 0
-
+FFT_Y_MAX = 0.0075
 
 # Spectrogram configuration
-SPEC_DURATION = 120       # Display last 10 seconds
-SPEC_FRAMES = 190           # 12.5 updates/sec
+SPEC_DURATION = 120                # seconds of history shown
+SPEC_FRAMES = int(round(SPEC_DURATION * NOMINAL_FS / HOP_SIZE))   # 300 frames
 SPEC_FREQ_MIN = 0
-SPEC_FREQ_MAX = 0.6
+SPEC_FREQ_MAX = 1
 
-SPEC_DB_MIN = -90
-SPEC_DB_MAX = -30
+# Shifted down 20 dB to match the corrected magnitude scale
+SPEC_DB_MIN = -110
+SPEC_DB_MAX = -50
 
 # ==========================================
 # SERIAL CONFIGURATION
@@ -78,11 +80,9 @@ fig.suptitle(
 # PLOT 1: RAW VOLTAGE WAVEFORM
 # ------------------------------------------
 
-wave_time = np.linspace(
-    WAVE_X_MIN,
-    WAVE_X_MAX,
-    FFT_N
-)
+nominal_window = (FFT_N - 1) / NOMINAL_FS
+
+wave_time = np.linspace(-nominal_window, 0, FFT_N)
 
 wave_line, = ax_wave.plot(
     wave_time,
@@ -93,7 +93,7 @@ ax_wave.set_title("Raw ADS1115 Voltage vs Time")
 ax_wave.set_xlabel("Time (seconds)")
 ax_wave.set_ylabel("Voltage (V)")
 
-ax_wave.set_xlim(WAVE_X_MIN, WAVE_X_MAX)
+ax_wave.set_xlim(-nominal_window, 0)
 
 ax_wave.grid(True)
 
@@ -142,15 +142,18 @@ spec_freqs = np.linspace(
 
 spec_history = np.full(
     (FFT_BINS, SPEC_FRAMES),
-    SPEC_DB_MIN
+    SPEC_DB_MIN,
+    dtype=float
 )
+
+nominal_span = SPEC_FRAMES * HOP_SIZE / NOMINAL_FS
 
 spec_image = ax_spec.imshow(
     spec_history,
     origin="lower",
     aspect="auto",
     extent=[
-        -SPEC_DURATION,
+        -nominal_span,
         0,
         SPEC_FREQ_MIN,
         SPEC_FREQ_MAX
@@ -165,7 +168,7 @@ ax_spec.set_title("Live Doppler Spectrogram")
 ax_spec.set_xlabel("Time (seconds ago)")
 ax_spec.set_ylabel("Frequency (Hz)")
 
-ax_spec.set_xlim(-SPEC_DURATION, 0)
+ax_spec.set_xlim(-nominal_span, 0)
 ax_spec.set_ylim(SPEC_FREQ_MIN, SPEC_FREQ_MAX)
 
 colorbar = fig.colorbar(
@@ -285,6 +288,12 @@ def update_plots(sample_freq, raw_voltage, magnitude):
         raw_voltage
     )
 
+    ax_wave.set_xlim(-duration, 0)
+
+    lo, hi = raw_voltage.min(), raw_voltage.max()
+    pad = max(0.05 * (hi - lo), 1e-3)
+    ax_wave.set_ylim(lo - pad, hi + pad)
+
     # --------------------------------------
     # 2. FFT
     # --------------------------------------
@@ -300,19 +309,21 @@ def update_plots(sample_freq, raw_voltage, magnitude):
 
     # Find dominant frequency, excluding DC
     idx = np.where((frequencies >= 0.1) & (frequencies <= 0.8))[0]
-    peak_index = idx[np.argmax(magnitude[idx])]
-    peak_freq = frequencies[peak_index]
-    peak_mag = magnitude[peak_index]
 
-    # Calculate radial velocity
-    velocity = peak_freq * WAVELENGTH / 2
+    if len(idx) > 0:
+        peak_index = idx[np.argmax(magnitude[idx])]
+        peak_freq = frequencies[peak_index]
+        peak_mag = magnitude[peak_index]
 
-    fft_info.set_text(
-        f"Sampling rate: {sample_freq:.1f} Hz\n"
-        f"Peak frequency: {peak_freq:.2f} Hz\n"
-        f"Peak magnitude: {peak_mag:.5f} V\n"
-        f"Radial velocity: {velocity:.4f} m/s"
-    )
+        # Calculate radial velocity
+        velocity = peak_freq * WAVELENGTH / 2
+
+        fft_info.set_text(
+            f"Sampling rate: {sample_freq:.1f} Hz\n"
+            f"Peak frequency: {peak_freq:.2f} Hz\n"
+            f"Peak magnitude: {peak_mag:.5f} V\n"
+            f"Radial velocity: {velocity:.4f} m/s"
+        )
 
     # --------------------------------------
     # 3. SPECTROGRAM
@@ -340,6 +351,19 @@ def update_plots(sample_freq, raw_voltage, magnitude):
 
     # Update spectrogram image
     spec_image.set_data(spec_history)
+
+    # Time axis from the measured rate and hop size
+    frame_period = HOP_SIZE / sample_freq      # seconds between frames
+    span = SPEC_FRAMES * frame_period
+
+    spec_image.set_extent([
+        -span,
+        0,
+        SPEC_FREQ_MIN,
+        SPEC_FREQ_MAX
+    ])
+
+    ax_spec.set_xlim(-span, 0)
 
     # --------------------------------------
     # REFRESH DISPLAY

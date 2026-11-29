@@ -9,7 +9,7 @@ import time
 # CONFIGURATION
 # ==========================================
 
-PORT = "COM4"          # Change to your ESP32 COM port
+PORT = "COM3"          # Change to your ESP32 COM port
 BAUD_RATE = 921600
 
 FFT_N = 512

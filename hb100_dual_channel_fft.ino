@@ -22,7 +22,7 @@
 #define SERIAL_BAUD 921600
 #define MAG_SCALE 100000.0f       // must match Python
 
-// Packet now carries a 1-byte channel id right after the sync marker
+// Packet carries a 1-byte channel id right after the sync marker
 #define PACKET_BYTES (2 + 1 + 4 + FFT_N * 4 + FFT_BINS * 2)
 
 // Second hardware I2C bus - fully independent from the default Wire bus
@@ -51,9 +51,7 @@ Channel channels[NUM_CHANNELS];
 
 uint32_t nextSampleUs = 0;
 
-// Single shared, non-blocking transmit buffer - both channels take turns
-// using it, same backpressure behavior as before but now shared across
-// two producers instead of one.
+// Single shared, non-blocking transmit buffer - both channels take turns.
 uint8_t txBuf[PACKET_BYTES];
 size_t txLen = 0;
 size_t txPos = 0;
@@ -91,11 +89,13 @@ void captureSample(Channel &ch, uint32_t now) {
 }
 
 // --------------------------------------------------
-// Compute FFT for one channel and queue a packet for transmission
+// Compute FFT for one channel and queue a packet for transmission.
+// Returns true if a packet was queued, false if the TX buffer was busy
+// (caller must NOT reset its hop counter in that case, so it retries).
 // --------------------------------------------------
-void computeAndSendFFT(Channel &ch, uint8_t channelId) {
+bool computeAndSendFFT(Channel &ch, uint8_t channelId) {
 
-  if (txPos < txLen) return;   // previous packet still draining, try again next loop
+  if (txPos < txLen) return false;   // previous packet still draining
 
   // Copy circular buffer into chronological order
   for (int i = 0; i < FFT_N; i++) {
@@ -146,8 +146,6 @@ void computeAndSendFFT(Channel &ch, uint8_t channelId) {
   }
 
   // ----------------------------------------------
-  // Build binary packet for Python
-  //
   // Packet format:
   // 2 bytes:    synchronization marker (AA 55)
   // 1 byte:     channel id (0 or 1)
@@ -159,14 +157,15 @@ void computeAndSendFFT(Channel &ch, uint8_t channelId) {
   const uint8_t sync[] = {0xAA, 0x55};
 
   uint8_t *p = txBuf;
-  memcpy(p, sync, 2);                              p += 2;
-  *p = channelId;                                  p += 1;
+  memcpy(p, sync, 2);                               p += 2;
+  *p = channelId;                                   p += 1;
   memcpy(p, &sampleFreq, 4);                        p += 4;
   memcpy(p, ch.raw_packet, sizeof(ch.raw_packet));  p += sizeof(ch.raw_packet);
   memcpy(p, magnitudes, sizeof(magnitudes));
 
   txLen = PACKET_BYTES;
   txPos = 0;
+  return true;
 }
 
 // --------------------------------------------------
@@ -191,7 +190,10 @@ void setup() {
     // Both ADS1115s default to address 0x48 (ADDR tied to GND) - that's fine
     // here since each one lives on its own physically separate I2C bus.
     if (!channels[c].ads.begin(ADS1X15_ADDRESS, channels[c].wire)) {
-      while (1) { delay(100); }
+      while (1) {
+        Serial.printf("ADS1115 init failed on channel %d\n", c);
+        delay(1000);
+      }
     }
 
     channels[c].ads.setGain(GAIN_ONE);
@@ -226,8 +228,12 @@ void loop() {
     for (int c = 0; c < NUM_CHANNELS; c++) {
       Channel &ch = channels[c];
       if (ch.samplesCollected == FFT_N && ch.samplesSinceFFT >= HOP_SIZE) {
-        ch.samplesSinceFFT = 0;
-        computeAndSendFFT(ch, (uint8_t)c);
+        // Only reset the hop counter if the packet was actually queued.
+        // If the TX buffer is busy, this channel stays "due" and retries
+        // on the next tick instead of losing its frame.
+        if (computeAndSendFFT(ch, (uint8_t)c)) {
+          ch.samplesSinceFFT = 0;
+        }
       }
     }
   }

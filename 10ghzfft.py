@@ -8,7 +8,7 @@ import time
 # CONFIGURATION
 # ==========================================
 
-PORT = "COM3"          # Change to your ESP32 COM port
+PORT = "COM14"          # Change to your ESP32 COM port
 BAUD_RATE = 921600
 
 FFT_N = 512
@@ -43,6 +43,11 @@ SPEC_FREQ_MAX = 1
 SPEC_DB_MIN = -110
 SPEC_DB_MAX = -50
 
+CHANNEL_LABELS = {
+    0: "HB100 Channel 0",
+    1: "HB100 Channel 1",
+}
+
 # ==========================================
 # SERIAL CONFIGURATION
 # ==========================================
@@ -66,119 +71,142 @@ print("Waiting for radar data...")
 
 plt.ion()
 
-fig, (ax_wave, ax_fft, ax_spec) = plt.subplots(
-    3, 1,
-    figsize=(12, 10)
-)
 
-fig.suptitle(
-    "Live 10 GHz Doppler Radar Analyzer",
-    fontsize=15
-)
+def build_dashboard(title):
+    """Creates one figure with the waveform/FFT/spectrogram stack and
+    returns a dict holding everything that needs updating per packet,
+    so each channel gets its own independent set of artists."""
 
-# ------------------------------------------
-# PLOT 1: RAW VOLTAGE WAVEFORM
-# ------------------------------------------
+    fig, (ax_wave, ax_fft, ax_spec) = plt.subplots(
+        3, 1,
+        figsize=(12, 10)
+    )
 
-nominal_window = (FFT_N - 1) / NOMINAL_FS
+    fig.suptitle(
+        f"Live 10 GHz Doppler Radar Analyzer - {title}",
+        fontsize=15
+    )
 
-wave_time = np.linspace(-nominal_window, 0, FFT_N)
+    # ------------------------------------------
+    # PLOT 1: RAW VOLTAGE WAVEFORM
+    # ------------------------------------------
 
-wave_line, = ax_wave.plot(
-    wave_time,
-    np.zeros(FFT_N)
-)
+    nominal_window = (FFT_N - 1) / NOMINAL_FS
 
-ax_wave.set_title("Raw ADS1115 Voltage vs Time")
-ax_wave.set_xlabel("Time (seconds)")
-ax_wave.set_ylabel("Voltage (V)")
+    wave_time = np.linspace(-nominal_window, 0, FFT_N)
 
-ax_wave.set_xlim(-nominal_window, 0)
+    wave_line, = ax_wave.plot(
+        wave_time,
+        np.zeros(FFT_N)
+    )
 
-ax_wave.grid(True)
+    ax_wave.set_title("Raw ADS1115 Voltage vs Time")
+    ax_wave.set_xlabel("Time (seconds)")
+    ax_wave.set_ylabel("Voltage (V)")
 
-# ------------------------------------------
-# PLOT 2: LIVE FFT
-# ------------------------------------------
+    ax_wave.set_xlim(-nominal_window, 0)
 
-frequencies = np.zeros(FFT_BINS)
-magnitudes = np.zeros(FFT_BINS)
+    ax_wave.grid(True)
 
-fft_line, = ax_fft.plot(
-    frequencies,
-    magnitudes
-)
+    # ------------------------------------------
+    # PLOT 2: LIVE FFT
+    # ------------------------------------------
 
-ax_fft.set_title("Live Doppler FFT")
-ax_fft.set_xlabel("Frequency (Hz)")
-ax_fft.set_ylabel("Magnitude (V)")
+    frequencies = np.zeros(FFT_BINS)
+    magnitudes = np.zeros(FFT_BINS)
 
-ax_fft.set_xlim(FFT_X_MIN, FFT_X_MAX)
-ax_fft.set_ylim(FFT_Y_MIN, FFT_Y_MAX)
+    fft_line, = ax_fft.plot(
+        frequencies,
+        magnitudes
+    )
 
-ax_fft.grid(True)
+    ax_fft.set_title("Live Doppler FFT")
+    ax_fft.set_xlabel("Frequency (Hz)")
+    ax_fft.set_ylabel("Magnitude (V)")
 
-fft_info = ax_fft.text(
-    0.02,
-    0.95,
-    "",
-    transform=ax_fft.transAxes,
-    verticalalignment="top",
-    fontsize=10
-)
+    ax_fft.set_xlim(FFT_X_MIN, FFT_X_MAX)
+    ax_fft.set_ylim(FFT_Y_MIN, FFT_Y_MAX)
 
-# ------------------------------------------
-# PLOT 3: LIVE SPECTROGRAM
-# ------------------------------------------
+    ax_fft.grid(True)
 
-spec_freqs = np.linspace(
-    SPEC_FREQ_MIN,
-    SPEC_FREQ_MAX,
-    FFT_BINS
-)
+    fft_info = ax_fft.text(
+        0.02,
+        0.95,
+        "",
+        transform=ax_fft.transAxes,
+        verticalalignment="top",
+        fontsize=10
+    )
 
-# Rows = frequency bins
-# Columns = successive FFT frames
+    # ------------------------------------------
+    # PLOT 3: LIVE SPECTROGRAM
+    # ------------------------------------------
 
-spec_history = np.full(
-    (FFT_BINS, SPEC_FRAMES),
-    SPEC_DB_MIN,
-    dtype=float
-)
-
-nominal_span = SPEC_FRAMES * HOP_SIZE / NOMINAL_FS
-
-spec_image = ax_spec.imshow(
-    spec_history,
-    origin="lower",
-    aspect="auto",
-    extent=[
-        -nominal_span,
-        0,
+    spec_freqs = np.linspace(
         SPEC_FREQ_MIN,
-        SPEC_FREQ_MAX
-    ],
-    vmin=SPEC_DB_MIN,
-    vmax=SPEC_DB_MAX,
-    cmap="inferno",
-    interpolation="nearest"
-)
+        SPEC_FREQ_MAX,
+        FFT_BINS
+    )
 
-ax_spec.set_title("Live Doppler Spectrogram")
-ax_spec.set_xlabel("Time (seconds ago)")
-ax_spec.set_ylabel("Frequency (Hz)")
+    spec_history = np.full(
+        (FFT_BINS, SPEC_FRAMES),
+        SPEC_DB_MIN,
+        dtype=float
+    )
 
-ax_spec.set_xlim(-nominal_span, 0)
-ax_spec.set_ylim(SPEC_FREQ_MIN, SPEC_FREQ_MAX)
+    nominal_span = SPEC_FRAMES * HOP_SIZE / NOMINAL_FS
 
-colorbar = fig.colorbar(
-    spec_image,
-    ax=ax_spec
-)
+    spec_image = ax_spec.imshow(
+        spec_history,
+        origin="lower",
+        aspect="auto",
+        extent=[
+            -nominal_span,
+            0,
+            SPEC_FREQ_MIN,
+            SPEC_FREQ_MAX
+        ],
+        vmin=SPEC_DB_MIN,
+        vmax=SPEC_DB_MAX,
+        cmap="inferno",
+        interpolation="nearest"
+    )
 
-colorbar.set_label("Magnitude (dBV)")
+    ax_spec.set_title("Live Doppler Spectrogram")
+    ax_spec.set_xlabel("Time (seconds ago)")
+    ax_spec.set_ylabel("Frequency (Hz)")
 
-plt.tight_layout()
+    ax_spec.set_xlim(-nominal_span, 0)
+    ax_spec.set_ylim(SPEC_FREQ_MIN, SPEC_FREQ_MAX)
+
+    colorbar = fig.colorbar(
+        spec_image,
+        ax=ax_spec
+    )
+
+    colorbar.set_label("Magnitude (dBV)")
+
+    plt.tight_layout()
+
+    return {
+        "fig": fig,
+        "wave_line": wave_line,
+        "fft_line": fft_line,
+        "fft_info": fft_info,
+        "ax_wave": ax_wave,
+        "ax_fft": ax_fft,
+        "ax_spec": ax_spec,
+        "spec_image": spec_image,
+        "spec_freqs": spec_freqs,
+        "spec_history": spec_history,
+    }
+
+
+# One independent dashboard per HB100 channel
+dashboards = {
+    0: build_dashboard(CHANNEL_LABELS[0]),
+    1: build_dashboard(CHANNEL_LABELS[1]),
+}
 
 # ==========================================
 # SERIAL BYTE READING
@@ -223,6 +251,19 @@ def receive_packet():
 
         previous = current
 
+    # Read channel id (0 or 1)
+    channel_data = read_exact(1)
+
+    if channel_data is None:
+        return None
+
+    channel_id = channel_data[0]
+
+    if channel_id not in dashboards:
+        # Unknown channel id - drop this packet rather than crash,
+        # likely means we resynced mid-stream.
+        return None
+
     # Read sampling frequency
     fs_data = read_exact(4)
 
@@ -260,16 +301,14 @@ def receive_packet():
         raw_magnitudes.astype(float) / MAG_SCALE
     )
 
-    return sample_freq, raw_voltage, magnitude
+    return channel_id, sample_freq, raw_voltage, magnitude
 
 
 # ==========================================
-# UPDATE PLOTS
+# UPDATE PLOTS FOR ONE CHANNEL
 # ==========================================
 
-def update_plots(sample_freq, raw_voltage, magnitude):
-
-    global spec_history
+def update_plots(state, sample_freq, raw_voltage, magnitude):
 
     # --------------------------------------
     # 1. RAW VOLTAGE WAVEFORM
@@ -283,16 +322,16 @@ def update_plots(sample_freq, raw_voltage, magnitude):
         FFT_N
     )
 
-    wave_line.set_data(
+    state["wave_line"].set_data(
         wave_time,
         raw_voltage
     )
 
-    ax_wave.set_xlim(-duration, 0)
+    state["ax_wave"].set_xlim(-duration, 0)
 
     lo, hi = raw_voltage.min(), raw_voltage.max()
     pad = max(0.05 * (hi - lo), 1e-3)
-    ax_wave.set_ylim(lo - pad, hi + pad)
+    state["ax_wave"].set_ylim(lo - pad, hi + pad)
 
     # --------------------------------------
     # 2. FFT
@@ -302,7 +341,7 @@ def update_plots(sample_freq, raw_voltage, magnitude):
         np.arange(FFT_BINS) * sample_freq / FFT_N
     )
 
-    fft_line.set_data(
+    state["fft_line"].set_data(
         frequencies,
         magnitude
     )
@@ -318,7 +357,7 @@ def update_plots(sample_freq, raw_voltage, magnitude):
         # Calculate radial velocity
         velocity = peak_freq * WAVELENGTH / 2
 
-        fft_info.set_text(
+        state["fft_info"].set_text(
             f"Sampling rate: {sample_freq:.1f} Hz\n"
             f"Peak frequency: {peak_freq:.2f} Hz\n"
             f"Peak magnitude: {peak_mag:.5f} V\n"
@@ -331,7 +370,7 @@ def update_plots(sample_freq, raw_voltage, magnitude):
 
     # Interpolate spectrum onto fixed frequency axis
     interpolated = np.interp(
-        spec_freqs,
+        state["spec_freqs"],
         frequencies,
         magnitude,
         left=0,
@@ -344,44 +383,52 @@ def update_plots(sample_freq, raw_voltage, magnitude):
     )
 
     # Shift history left by one frame
-    spec_history[:, :-1] = spec_history[:, 1:]
+    state["spec_history"][:, :-1] = state["spec_history"][:, 1:]
 
     # Add newest FFT at the right side
-    spec_history[:, -1] = magnitude_db
+    state["spec_history"][:, -1] = magnitude_db
 
     # Update spectrogram image
-    spec_image.set_data(spec_history)
+    state["spec_image"].set_data(state["spec_history"])
 
     # Time axis from the measured rate and hop size
     frame_period = HOP_SIZE / sample_freq      # seconds between frames
     span = SPEC_FRAMES * frame_period
 
-    spec_image.set_extent([
+    state["spec_image"].set_extent([
         -span,
         0,
         SPEC_FREQ_MIN,
         SPEC_FREQ_MAX
     ])
 
-    ax_spec.set_xlim(-span, 0)
+    state["ax_spec"].set_xlim(-span, 0)
 
     # --------------------------------------
     # REFRESH DISPLAY
     # --------------------------------------
 
-    fig.canvas.draw_idle()
-    fig.canvas.flush_events()
+    state["fig"].canvas.draw_idle()
+    state["fig"].canvas.flush_events()
 
 
 # ==========================================
 # MAIN LIVE LOOP
 # ==========================================
 
-packet_count = 0
+packet_counts = {0: 0, 1: 0}
+
+
+def any_window_open():
+    return any(
+        plt.fignum_exists(state["fig"].number)
+        for state in dashboards.values()
+    )
+
 
 try:
 
-    while plt.fignum_exists(fig.number):
+    while any_window_open():
 
         packet = receive_packet()
 
@@ -389,19 +436,21 @@ try:
             plt.pause(0.001)
             continue
 
-        sample_freq, raw_voltage, magnitude = packet
+        channel_id, sample_freq, raw_voltage, magnitude = packet
 
         update_plots(
+            dashboards[channel_id],
             sample_freq,
             raw_voltage,
             magnitude
         )
 
-        packet_count += 1
+        packet_counts[channel_id] += 1
 
-        if packet_count % 25 == 0:
+        if packet_counts[channel_id] % 25 == 0:
             print(
-                f"Received {packet_count} FFT frames | "
+                f"[{CHANNEL_LABELS[channel_id]}] "
+                f"Received {packet_counts[channel_id]} FFT frames | "
                 f"Sample rate: {sample_freq:.1f} Hz"
             )
 

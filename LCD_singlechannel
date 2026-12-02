@@ -1,17 +1,20 @@
 // ============================================================
-// HB100 breathing detector (CHANNEL 0 ONLY) -> ST7735 160x128 TFT
+// HB100 motion/presence detector (CHANNEL 0 ONLY) -> ST7735 160x128 TFT
 //
-// Channel 1 code is commented out (marked "CH1 DISABLED") because that
-// HB100 is out of service. To bring it back: uncomment every CH1 line and
-// set NUM_CHANNELS back to 2.
+// Channel 1 code is commented out (marked "CH1 DISABLED").
 //
-// Samples HB100 channel 0 through an ADS1115, runs a 512-pt FFT,
-// looks for energy in the breathing band, and shows:
-//     YES / NO       (big, green / red)
-//     Confidence NN%
-// No Python / PC needed.
+// What a person looks like on the spectrogram: short vertical streaks where
+// the whole 0.25-1 Hz band lights up and turns mottled. An empty room is a
+// flat, quiet band. So each analysis frame (0.4 s) measures, inside that band:
+//   - LEVEL:     mean magnitude in dB
+//   - ROUGHNESS: standard deviation of the dB values across bins (mottling)
+// and compares both against a slowly adapting "quiet room" baseline.
+// A burst of activity sets a presence score that then decays slowly
+// (HOLD_SECONDS), so the answer stays YES between movements.
 //
-// Libraries (Library Manager): Adafruit GFX Library, Adafruit ST7735 and ST7789
+// Shows: YES / NO (big) and Confidence NN%.
+//
+// Libraries: Adafruit GFX Library, Adafruit ST7735 and ST7789
 // ============================================================
 
 #include <Wire.h>
@@ -20,13 +23,13 @@
 #include <Adafruit_ST7735.h>
 #include <Adafruit_ADS1X15.h>
 #include "ESP32_fft.h"
-#include <algorithm>
 #include <math.h>
 
 // ---------------- Hardware ----------------
 // Channel 0 I2C bus
 #define SDA_PIN_0 8
 #define SCL_PIN_0 9
+
 // CH1 DISABLED
 // Channel 1 I2C bus
 // #define SDA_PIN_1 5
@@ -34,33 +37,47 @@
 
 #define NUM_CHANNELS 1   // CH1 DISABLED (was 2)
 
-// ST7735 TFT (hardware SPI). These SCK/MOSI pins are the ESP32-S3 default
-// SPI pins, so they match what the SPI library expects.
-#define TFT_SCK   12   // display pin "SCK" / "SCL"
-#define TFT_MOSI  11   // display pin "SDA" / "MOSI"
-#define TFT_CS    10
-#define TFT_DC    14   // display pin "DC" / "A0"
-#define TFT_RST   15
-// Display VCC -> 3V3, GND -> GND, LED/BL -> 3V3 (or a GPIO if you want to dim it)
+// ST7735 TFT (hardware SPI), ESP32-S3 default SPI pins
+#define TFT_SCK   12   // display "SCK"
+#define TFT_MOSI  11   // display "MOSI"
+#define TFT_CS    10   // display "TFTCS"
+#define TFT_DC    14   // display "D/C"
+#define TFT_RST   15   // display "RESET"
+// LITE -> 3V3, VCC -> 3V3, GND -> GND, MISO / CARDCS not connected
 
 #define DISPLAY_UPDATE_MS 500
 
-// ---------------- Sampling / FFT (unchanged from the working sketch) ----------------
+// ---------------- Sampling / FFT (unchanged) ----------------
 #define FFT_N 512
 #define FFT_BINS (FFT_N / 2)
 #define SAMPLE_INTERVAL_US 1250   // ADC poll period
-#define DECIM 20                  // output rate = 1e6/(1250*20) = 40 Hz
-#define HOP_SIZE 16               // new analysis every 16 output samples = 0.4 s
+#define DECIM 20                  // output rate = 40 Hz
+#define HOP_SIZE 16               // new analysis every 16 samples = 0.4 s
 
 // ---------------- Detection tuning ----------------
-#define BREATH_MIN_HZ 0.15f       // breathing band (skip DC leakage below this)
-#define BREATH_MAX_HZ 0.80f
-#define NOISE_MIN_HZ  1.0f        // reference band used as the noise floor
-#define NOISE_MAX_HZ  5.0f
-#define SNR_LOW_DB    6.0f        // peak this far above noise  -> score 0
-#define SNR_HIGH_DB   20.0f       // peak this far above noise  -> score 1
-#define MIN_PEAK_V    0.0003f     // in-band peak must exceed this (volts) to count
-#define SCORE_ALPHA   0.10f       // per-frame smoothing (~4 s time constant)
+// Band where the streaks show up (starts above the DC leakage strip)
+#define BAND_MIN_HZ 0.25f
+#define BAND_MAX_HZ 1.00f
+
+// Frames used to learn the quiet baseline after the buffer first fills
+// (25 frames = 10 s). Keep the area empty/still during this time.
+#define SETTLE_FRAMES 25
+
+// Baseline tracking per frame: falls fast, rises very slowly, so a person
+// moving around can't "teach" the detector that activity is normal.
+#define BASE_SETTLE_ALPHA 0.20f
+#define BASE_FALL_ALPHA   0.05f   // ~8 s time constant
+#define BASE_RISE_ALPHA   0.003f  // ~2 min time constant
+
+// Deviation above baseline (dB) that maps to activity 0 -> 1
+#define LEVEL_LOW_DB   2.0f
+#define LEVEL_HIGH_DB  6.0f
+#define ROUGH_LOW_DB   1.5f
+#define ROUGH_HIGH_DB  4.0f
+
+// After a burst, how long the answer stays YES (score falls to 50% after
+// about 0.7 x this many seconds)
+#define HOLD_SECONDS 40.0f
 
 #define DEBUG_SERIAL 1            // 1 = print tuning info once per second
 
@@ -68,6 +85,11 @@
 // TwoWire I2C_1 = TwoWire(1);
 
 Adafruit_ST7735 tft(&SPI, TFT_CS, TFT_DC, TFT_RST);
+
+struct Baseline {
+  float v = 0;
+  bool init = false;
+};
 
 struct Channel {
   Adafruit_ADS1115 ads;
@@ -87,11 +109,15 @@ struct Channel {
   int accumCount = 0;
 
   // detection state
-  float score = 0;          // smoothed 0..1 "breathing present"
+  Baseline levelBase;
+  Baseline roughBase;
+  float score = 0;          // 0..1 "person present", with slow decay
   int framesDone = 0;
-  float lastPeakHz = 0;
-  float lastPeakDb = -200;
-  float lastSnrDb = 0;
+
+  // for debug printing
+  float lastLevelDb = 0, lastLevelDev = 0;
+  float lastRoughDb = 0, lastRoughDev = 0;
+  float lastActivity = 0;
 };
 
 Channel channels[NUM_CHANNELS];
@@ -118,8 +144,8 @@ void drawWarmupScreen() {
   tft.print("Warming up");
   tft.setTextSize(1);
   tft.setTextColor(COLOR_GRAY);
-  tft.setCursor(26, 78);
-  tft.print("collecting data...");
+  tft.setCursor(29, 78);
+  tft.print("learning baseline");
 }
 
 void drawResultScreenStatic() {
@@ -135,7 +161,7 @@ void drawResultScreenStatic() {
 // Only redraws what changed, so there is no flicker and little SPI time.
 void updateDisplay() {
 
-  bool ready = (channels[0].framesDone > 0);   // CH1 DISABLED: was also || channels[1].framesDone > 0
+  bool ready = (channels[0].framesDone >= SETTLE_FRAMES);   // CH1 DISABLED: channel 0 only
 
   if (!ready) {
     if (screenState != SCREEN_WARMUP) {
@@ -150,17 +176,20 @@ void updateDisplay() {
     screenState = SCREEN_RESULT;
   }
 
-  // Channel 0 only (CH1 DISABLED: was fmaxf(channels[0].score, channels[1].score))
-  float p = channels[0].score;
+  float p = channels[0].score;   // CH1 DISABLED: channel 0 only
   bool present = (p >= 0.5f);
   float conf = present ? p : (1.0f - p);
   int pct = (int)lroundf(conf * 100.0f);
 
   if ((int)present != lastPresent) {
+    // High-contrast banner: black text on solid green, white text on solid red
+    uint16_t bg = present ? ST77XX_GREEN : ST77XX_RED;
+    uint16_t fg = present ? ST77XX_BLACK : ST77XX_WHITE;
+    tft.fillRect(0, 0, 160, 58, bg);
     tft.setTextSize(5);
-    tft.setTextColor(present ? ST77XX_GREEN : ST77XX_RED, ST77XX_BLACK);
-    tft.setCursor(35, 10);
-    tft.print(present ? "YES" : "NO ");   // padded so "NO" erases the "S"
+    tft.setTextColor(fg, bg);
+    tft.setCursor(present ? 35 : 50, 9);   // centered: "YES" is 90 px wide, "NO" is 60 px
+    tft.print(present ? "YES" : "NO");
     lastPresent = present;
   }
 
@@ -194,7 +223,33 @@ void captureSample(Channel &ch, uint32_t now) {
 }
 
 // ============================================================
-// FFT + breathing detection for one channel
+// Detection helpers
+// ============================================================
+
+// Returns how far x is above the baseline (before updating it), then moves
+// the baseline toward x: quickly when x is lower, very slowly when higher.
+float updateBaseline(Baseline &b, float x, bool settling) {
+  if (!b.init) {
+    b.v = x;
+    b.init = true;
+    return 0;
+  }
+  float d = x - b.v;
+  float a = settling ? BASE_SETTLE_ALPHA
+                     : (d < 0 ? BASE_FALL_ALPHA : BASE_RISE_ALPHA);
+  b.v += a * d;
+  return d;
+}
+
+float rampScore(float x, float low, float high) {
+  float r = (x - low) / (high - low);
+  if (r < 0) r = 0;
+  if (r > 1) r = 1;
+  return r;
+}
+
+// ============================================================
+// FFT + activity detection for one channel
 // ============================================================
 void analyzeChannel(Channel &ch) {
 
@@ -217,63 +272,53 @@ void analyzeChannel(Channel &ch) {
   FFT.execute();
   FFT.complexToMagnitude();
 
-  // One-sided amplitude spectrum in volts
-  float mags[FFT_BINS];
-  for (int i = 0; i < FFT_BINS; i++) {
-    float m = ch.fft_output[i] / FFT_N;
-    if (i > 0) m *= 2.0f;
-    mags[i] = m;
-  }
-
   float binHz = sampleFreq / FFT_N;
 
-  int bMin = (int)ceilf(BREATH_MIN_HZ / binHz);
-  int bMax = (int)floorf(BREATH_MAX_HZ / binHz);
-  int nMin = (int)ceilf(NOISE_MIN_HZ / binHz);
-  int nMax = (int)floorf(NOISE_MAX_HZ / binHz);
+  int bMin = (int)ceilf(BAND_MIN_HZ / binHz);
+  int bMax = (int)floorf(BAND_MAX_HZ / binHz);
   if (bMin < 1) bMin = 1;
   if (bMax > FFT_BINS - 1) bMax = FFT_BINS - 1;
-  if (nMin < 1) nMin = 1;
-  if (nMax > FFT_BINS - 1) nMax = FFT_BINS - 1;
+  if (bMax <= bMin) return;
 
-  // Strongest bin inside the breathing band
-  float peak = 0;
-  int peakBin = bMin;
+  // Mean and spread of the band's magnitudes in dBV (same scale as the spectrogram)
+  float sum = 0, sumSq = 0;
+  int cnt = 0;
   for (int i = bMin; i <= bMax; i++) {
-    if (mags[i] > peak) {
-      peak = mags[i];
-      peakBin = i;
-    }
+    float m = ch.fft_output[i] / FFT_N * 2.0f;       // one-sided amplitude, volts
+    float db = 20.0f * log10f(fmaxf(m, 1e-7f));
+    sum += db;
+    sumSq += db * db;
+    cnt++;
   }
+  float levelDb = sum / cnt;
+  float var = sumSq / cnt - levelDb * levelDb;
+  if (var < 0) var = 0;
+  float roughDb = sqrtf(var);
 
-  // Noise floor = median magnitude of the reference band
-  float tmp[FFT_BINS];
-  int n = 0;
-  for (int i = nMin; i <= nMax; i++) tmp[n++] = mags[i];
+  bool settling = (ch.framesDone < SETTLE_FRAMES);
 
-  float noise = 1e-7f;
-  if (n >= 8) {
-    std::nth_element(tmp, tmp + n / 2, tmp + n);
-    noise = tmp[n / 2];
+  float levelDev = updateBaseline(ch.levelBase, levelDb, settling);
+  float roughDev = updateBaseline(ch.roughBase, roughDb, settling);
+
+  float activity = 0;
+
+  if (!settling) {
+    float levelScore = rampScore(levelDev, LEVEL_LOW_DB, LEVEL_HIGH_DB);
+    float roughScore = rampScore(roughDev, ROUGH_LOW_DB, ROUGH_HIGH_DB);
+    activity = fmaxf(levelScore, roughScore);
+
+    // Peak-hold with slow decay: a burst sets the score, quiet lets it fade
+    float frameSec = HOP_SIZE * DECIM * SAMPLE_INTERVAL_US / 1e6f;   // 0.4 s
+    float decay = expf(-frameSec / HOLD_SECONDS);
+    ch.score = fmaxf(activity, ch.score * decay);
   }
-  if (noise < 1e-7f) noise = 1e-7f;
-  if (peak < 1e-9f) peak = 1e-9f;
-
-  float snrDb = 20.0f * log10f(peak / noise);
-
-  // Per-frame score: how far the breathing-band peak stands above the noise
-  float raw = (snrDb - SNR_LOW_DB) / (SNR_HIGH_DB - SNR_LOW_DB);
-  if (raw < 0) raw = 0;
-  if (raw > 1) raw = 1;
-  if (peak < MIN_PEAK_V) raw = 0;
-
-  // Smooth over time so one noisy frame can't flip the answer
-  ch.score += SCORE_ALPHA * (raw - ch.score);
 
   ch.framesDone++;
-  ch.lastPeakHz = peakBin * binHz;
-  ch.lastPeakDb = 20.0f * log10f(peak);
-  ch.lastSnrDb = snrDb;
+  ch.lastLevelDb = levelDb;
+  ch.lastLevelDev = levelDev;
+  ch.lastRoughDb = roughDb;
+  ch.lastRoughDev = roughDev;
+  ch.lastActivity = activity;
 }
 
 // ============================================================
@@ -285,7 +330,7 @@ void setup() {
 
   // TFT first so we can show errors on it
   SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
-  tft.initR(INITR_BLACKTAB);      // see note: try INITR_GREENTAB / INITR_REDTAB if colors/offset are off
+  tft.initR(INITR_BLACKTAB);      // try INITR_GREENTAB / INITR_REDTAB if colors/offset are off
   tft.setRotation(1);             // landscape, 160 wide x 128 tall
   tft.fillScreen(ST77XX_BLACK);
 
@@ -342,7 +387,6 @@ void loop() {
       captureSample(channels[c], now);
     }
 
-    // Analyze at most one channel per tick so the two FFTs don't pile up
     for (int c = 0; c < NUM_CHANNELS; c++) {
       Channel &ch = channels[c];
       if (ch.samplesCollected == FFT_N && ch.samplesSinceFFT >= HOP_SIZE) {
@@ -364,12 +408,12 @@ void loop() {
   if (ms - lastDebugMs >= 1000) {
     lastDebugMs = ms;
     Serial.printf(
-      "ch0: peak %.2f Hz %.1f dBV snr %.1f dB score %.2f\n",
-      channels[0].lastPeakHz, channels[0].lastPeakDb, channels[0].lastSnrDb, channels[0].score);
+      "ch0: level %.1f dB (dev %+.1f) rough %.1f dB (dev %+.1f) activity %.2f score %.2f\n",
+      channels[0].lastLevelDb, channels[0].lastLevelDev,
+      channels[0].lastRoughDb, channels[0].lastRoughDev,
+      channels[0].lastActivity, channels[0].score);
     // CH1 DISABLED
-    // Serial.printf(
-    //   "ch1: peak %.2f Hz %.1f dBV snr %.1f dB score %.2f\n",
-    //   channels[1].lastPeakHz, channels[1].lastPeakDb, channels[1].lastSnrDb, channels[1].score);
+    // Serial.printf("ch1: ...\n");
   }
 #endif
 }

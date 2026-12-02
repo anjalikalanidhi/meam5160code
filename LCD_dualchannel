@@ -1,0 +1,365 @@
+// ============================================================
+// HB100 dual-channel breathing detector -> ST7735 160x128 TFT
+//
+// Samples both HB100 channels through two ADS1115s, runs a 512-pt FFT
+// on each, looks for energy in the breathing band, and shows:
+//     YES / NO       (big, green / red)
+//     Confidence NN%
+// No Python / PC needed.
+//
+// Libraries (Library Manager): Adafruit GFX Library, Adafruit ST7735 and ST7789
+// ============================================================
+
+#include <Wire.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <Adafruit_ADS1X15.h>
+#include "ESP32_fft.h"
+#include <algorithm>
+#include <math.h>
+
+// ---------------- Hardware ----------------
+// Channel 0 I2C bus
+#define SDA_PIN_0 8
+#define SCL_PIN_0 9
+// Channel 1 I2C bus
+#define SDA_PIN_1 5
+#define SCL_PIN_1 6
+
+#define NUM_CHANNELS 2
+
+// ST7735 TFT (hardware SPI). These SCK/MOSI pins are the ESP32-S3 default
+// SPI pins, so they match what the SPI library expects.
+#define TFT_SCK   12   // display pin "SCK" / "SCL"
+#define TFT_MOSI  11   // display pin "SDA" / "MOSI"
+#define TFT_CS    10
+#define TFT_DC    14   // display pin "DC" / "A0"
+#define TFT_RST   15
+// Display VCC -> 3V3, GND -> GND, LED/BL -> 3V3 (or a GPIO if you want to dim it)
+
+#define DISPLAY_UPDATE_MS 500
+
+// ---------------- Sampling / FFT (unchanged from the working sketch) ----------------
+#define FFT_N 512
+#define FFT_BINS (FFT_N / 2)
+#define SAMPLE_INTERVAL_US 1250   // ADC poll period
+#define DECIM 20                  // output rate = 1e6/(1250*20) = 40 Hz
+#define HOP_SIZE 16               // new analysis every 16 output samples = 0.4 s
+
+// ---------------- Detection tuning ----------------
+#define BREATH_MIN_HZ 0.15f       // breathing band (skip DC leakage below this)
+#define BREATH_MAX_HZ 0.80f
+#define NOISE_MIN_HZ  1.0f        // reference band used as the noise floor
+#define NOISE_MAX_HZ  5.0f
+#define SNR_LOW_DB    6.0f        // peak this far above noise  -> score 0
+#define SNR_HIGH_DB   20.0f       // peak this far above noise  -> score 1
+#define MIN_PEAK_V    0.0003f     // in-band peak must exceed this (volts) to count
+#define SCORE_ALPHA   0.10f       // per-frame smoothing (~4 s time constant)
+
+#define DEBUG_SERIAL 1            // 1 = print tuning info once per second
+
+TwoWire I2C_1 = TwoWire(1);
+Adafruit_ST7735 tft(&SPI, TFT_CS, TFT_DC, TFT_RST);
+
+struct Channel {
+  Adafruit_ADS1115 ads;
+  TwoWire *wire;
+  uint8_t sda, scl;
+
+  float samples[FFT_N];
+  uint32_t timestamps[FFT_N];
+  float fft_input[FFT_N];
+  float fft_output[FFT_N];
+
+  int writeIndex = 0;
+  int samplesCollected = 0;
+  int samplesSinceFFT = 0;
+
+  float accum = 0;
+  int accumCount = 0;
+
+  // detection state
+  float score = 0;          // smoothed 0..1 "breathing present"
+  int framesDone = 0;
+  float lastPeakHz = 0;
+  float lastPeakDb = -200;
+  float lastSnrDb = 0;
+};
+
+Channel channels[NUM_CHANNELS];
+
+uint32_t nextSampleUs = 0;
+uint32_t lastDisplayMs = 0;
+uint32_t lastDebugMs = 0;
+
+// ============================================================
+// Display
+// ============================================================
+#define COLOR_GRAY 0x7BEF
+
+enum ScreenState { SCREEN_NONE, SCREEN_WARMUP, SCREEN_RESULT };
+ScreenState screenState = SCREEN_NONE;
+int lastPresent = -1;
+int lastPct = -1;
+
+void drawWarmupScreen() {
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(ST77XX_YELLOW);
+  tft.setCursor(20, 48);
+  tft.print("Warming up");
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_GRAY);
+  tft.setCursor(26, 78);
+  tft.print("collecting data...");
+}
+
+void drawResultScreenStatic() {
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(COLOR_GRAY);
+  tft.setCursor(20, 62);
+  tft.print("Confidence");
+  lastPresent = -1;
+  lastPct = -1;
+}
+
+// Only redraws what changed, so there is no flicker and little SPI time.
+void updateDisplay() {
+
+  bool ready = (channels[0].framesDone > 0) || (channels[1].framesDone > 0);
+
+  if (!ready) {
+    if (screenState != SCREEN_WARMUP) {
+      drawWarmupScreen();
+      screenState = SCREEN_WARMUP;
+    }
+    return;
+  }
+
+  if (screenState != SCREEN_RESULT) {
+    drawResultScreenStatic();
+    screenState = SCREEN_RESULT;
+  }
+
+  // A person on either radar counts
+  float p = fmaxf(channels[0].score, channels[1].score);
+  bool present = (p >= 0.5f);
+  float conf = present ? p : (1.0f - p);
+  int pct = (int)lroundf(conf * 100.0f);
+
+  if ((int)present != lastPresent) {
+    tft.setTextSize(5);
+    tft.setTextColor(present ? ST77XX_GREEN : ST77XX_RED, ST77XX_BLACK);
+    tft.setCursor(35, 10);
+    tft.print(present ? "YES" : "NO ");   // padded so "NO" erases the "S"
+    lastPresent = present;
+  }
+
+  if (pct != lastPct) {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%3d%%", pct);
+    tft.setTextSize(4);
+    tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+    tft.setCursor(32, 88);
+    tft.print(buf);
+    lastPct = pct;
+  }
+}
+
+// ============================================================
+// Sampling
+// ============================================================
+void captureSample(Channel &ch, uint32_t now) {
+  ch.accum += ch.ads.computeVolts(ch.ads.getLastConversionResults());
+  if (++ch.accumCount < DECIM) return;
+
+  float voltage = ch.accum / DECIM;
+  ch.accum = 0;
+  ch.accumCount = 0;
+
+  ch.samples[ch.writeIndex] = voltage;
+  ch.timestamps[ch.writeIndex] = now;
+  ch.writeIndex = (ch.writeIndex + 1) % FFT_N;
+  if (ch.samplesCollected < FFT_N) ch.samplesCollected++;
+  ch.samplesSinceFFT++;
+}
+
+// ============================================================
+// FFT + breathing detection for one channel
+// ============================================================
+void analyzeChannel(Channel &ch) {
+
+  // Chronological copy of the circular buffer
+  for (int i = 0; i < FFT_N; i++) {
+    ch.fft_input[i] = ch.samples[(ch.writeIndex + i) % FFT_N];
+  }
+
+  uint32_t oldest = ch.timestamps[ch.writeIndex];
+  uint32_t newest = ch.timestamps[(ch.writeIndex + FFT_N - 1) % FFT_N];
+  uint32_t elapsed = newest - oldest;
+  if (elapsed == 0) return;
+
+  float sampleFreq = (FFT_N - 1) * 1000000.0f / elapsed;
+
+  ESP_fft FFT(FFT_N, sampleFreq, FFT_REAL, FFT_FORWARD,
+              ch.fft_input, ch.fft_output);
+  FFT.removeDC();
+  FFT.hammingWindow();
+  FFT.execute();
+  FFT.complexToMagnitude();
+
+  // One-sided amplitude spectrum in volts
+  float mags[FFT_BINS];
+  for (int i = 0; i < FFT_BINS; i++) {
+    float m = ch.fft_output[i] / FFT_N;
+    if (i > 0) m *= 2.0f;
+    mags[i] = m;
+  }
+
+  float binHz = sampleFreq / FFT_N;
+
+  int bMin = (int)ceilf(BREATH_MIN_HZ / binHz);
+  int bMax = (int)floorf(BREATH_MAX_HZ / binHz);
+  int nMin = (int)ceilf(NOISE_MIN_HZ / binHz);
+  int nMax = (int)floorf(NOISE_MAX_HZ / binHz);
+  if (bMin < 1) bMin = 1;
+  if (bMax > FFT_BINS - 1) bMax = FFT_BINS - 1;
+  if (nMin < 1) nMin = 1;
+  if (nMax > FFT_BINS - 1) nMax = FFT_BINS - 1;
+
+  // Strongest bin inside the breathing band
+  float peak = 0;
+  int peakBin = bMin;
+  for (int i = bMin; i <= bMax; i++) {
+    if (mags[i] > peak) {
+      peak = mags[i];
+      peakBin = i;
+    }
+  }
+
+  // Noise floor = median magnitude of the reference band
+  float tmp[FFT_BINS];
+  int n = 0;
+  for (int i = nMin; i <= nMax; i++) tmp[n++] = mags[i];
+
+  float noise = 1e-7f;
+  if (n >= 8) {
+    std::nth_element(tmp, tmp + n / 2, tmp + n);
+    noise = tmp[n / 2];
+  }
+  if (noise < 1e-7f) noise = 1e-7f;
+  if (peak < 1e-9f) peak = 1e-9f;
+
+  float snrDb = 20.0f * log10f(peak / noise);
+
+  // Per-frame score: how far the breathing-band peak stands above the noise
+  float raw = (snrDb - SNR_LOW_DB) / (SNR_HIGH_DB - SNR_LOW_DB);
+  if (raw < 0) raw = 0;
+  if (raw > 1) raw = 1;
+  if (peak < MIN_PEAK_V) raw = 0;
+
+  // Smooth over time so one noisy frame can't flip the answer
+  ch.score += SCORE_ALPHA * (raw - ch.score);
+
+  ch.framesDone++;
+  ch.lastPeakHz = peakBin * binHz;
+  ch.lastPeakDb = 20.0f * log10f(peak);
+  ch.lastSnrDb = snrDb;
+}
+
+// ============================================================
+// Setup
+// ============================================================
+void setup() {
+
+  Serial.begin(115200);
+
+  // TFT first so we can show errors on it
+  SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
+  tft.initR(INITR_BLACKTAB);      // see note: try INITR_GREENTAB / INITR_REDTAB if colors/offset are off
+  tft.setRotation(1);             // landscape, 160 wide x 128 tall
+  tft.fillScreen(ST77XX_BLACK);
+
+  channels[0].wire = &Wire;
+  channels[0].sda  = SDA_PIN_0;
+  channels[0].scl  = SCL_PIN_0;
+
+  channels[1].wire = &I2C_1;
+  channels[1].sda  = SDA_PIN_1;
+  channels[1].scl  = SCL_PIN_1;
+
+  for (int c = 0; c < NUM_CHANNELS; c++) {
+    channels[c].wire->begin(channels[c].sda, channels[c].scl);
+    channels[c].wire->setClock(400000);
+
+    if (!channels[c].ads.begin(ADS1X15_ADDRESS, channels[c].wire)) {
+      tft.setTextSize(2);
+      tft.setTextColor(ST77XX_RED);
+      tft.setCursor(10, 50);
+      tft.printf("ADS fail ch%d", c);
+      while (1) {
+        Serial.printf("ADS1115 init failed on channel %d\n", c);
+        delay(1000);
+      }
+    }
+
+    channels[c].ads.setGain(GAIN_ONE);
+    channels[c].ads.setDataRate(RATE_ADS1115_860SPS);
+    channels[c].ads.startADCReading(ADS1X15_REG_CONFIG_MUX_SINGLE_0, true);
+  }
+
+  updateDisplay();
+  nextSampleUs = micros() + SAMPLE_INTERVAL_US;
+}
+
+// ============================================================
+// Main loop
+// ============================================================
+void loop() {
+
+  uint32_t now = micros();
+
+  if ((int32_t)(now - nextSampleUs) >= 0) {
+
+    nextSampleUs += SAMPLE_INTERVAL_US;
+
+    // Fell behind (FFT / display write): resync instead of bursting
+    if ((int32_t)(now - nextSampleUs) >= 0) {
+      nextSampleUs = now + SAMPLE_INTERVAL_US;
+    }
+
+    for (int c = 0; c < NUM_CHANNELS; c++) {
+      captureSample(channels[c], now);
+    }
+
+    // Analyze at most one channel per tick so the two FFTs don't pile up
+    for (int c = 0; c < NUM_CHANNELS; c++) {
+      Channel &ch = channels[c];
+      if (ch.samplesCollected == FFT_N && ch.samplesSinceFFT >= HOP_SIZE) {
+        analyzeChannel(ch);
+        ch.samplesSinceFFT = 0;
+        break;
+      }
+    }
+  }
+
+  uint32_t ms = millis();
+
+  if (ms - lastDisplayMs >= DISPLAY_UPDATE_MS) {
+    lastDisplayMs = ms;
+    updateDisplay();
+  }
+
+#if DEBUG_SERIAL
+  if (ms - lastDebugMs >= 1000) {
+    lastDebugMs = ms;
+    Serial.printf(
+      "ch0: peak %.2f Hz %.1f dBV snr %.1f dB score %.2f | "
+      "ch1: peak %.2f Hz %.1f dBV snr %.1f dB score %.2f\n",
+      channels[0].lastPeakHz, channels[0].lastPeakDb, channels[0].lastSnrDb, channels[0].score,
+      channels[1].lastPeakHz, channels[1].lastPeakDb, channels[1].lastSnrDb, channels[1].score);
+  }
+#endif
+}

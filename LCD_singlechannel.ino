@@ -1,4 +1,3 @@
-// ============================================================
 // HB100 motion/presence detector (CHANNEL 0 ONLY) -> ST7735 160x128 TFT
 //
 // Channel 1 code is commented out (marked "CH1 DISABLED").
@@ -15,7 +14,6 @@
 // Shows: YES / NO (big) and Confidence NN%.
 //
 // Libraries: Adafruit GFX Library, Adafruit ST7735 and ST7789
-// ============================================================
 
 #include <Wire.h>
 #include <SPI.h>
@@ -25,7 +23,7 @@
 #include "ESP32_fft.h"
 #include <math.h>
 
-// ---------------- Hardware ----------------
+// Hardware
 // Channel 0 I2C bus
 #define SDA_PIN_0 8
 #define SCL_PIN_0 9
@@ -47,14 +45,14 @@
 
 #define DISPLAY_UPDATE_MS 500
 
-// ---------------- Sampling / FFT (unchanged) ----------------
+// FFT
 #define FFT_N 512
 #define FFT_BINS (FFT_N / 2)
 #define SAMPLE_INTERVAL_US 1250   // ADC poll period
 #define DECIM 20                  // output rate = 40 Hz
 #define HOP_SIZE 16               // new analysis every 16 samples = 0.4 s
 
-// ---------------- Detection tuning ----------------
+// Detection tuning
 // Band where the streaks show up (starts above the DC leakage strip)
 #define BAND_MIN_HZ 0.25f
 #define BAND_MAX_HZ 1.00f
@@ -126,9 +124,7 @@ uint32_t nextSampleUs = 0;
 uint32_t lastDisplayMs = 0;
 uint32_t lastDebugMs = 0;
 
-// ============================================================
 // Display
-// ============================================================
 #define COLOR_GRAY 0x7BEF
 
 enum ScreenState { SCREEN_NONE, SCREEN_WARMUP, SCREEN_RESULT };
@@ -204,9 +200,7 @@ void updateDisplay() {
   }
 }
 
-// ============================================================
 // Sampling
-// ============================================================
 void captureSample(Channel &ch, uint32_t now) {
   ch.accum += ch.ads.computeVolts(ch.ads.getLastConversionResults());
   if (++ch.accumCount < DECIM) return;
@@ -222,9 +216,7 @@ void captureSample(Channel &ch, uint32_t now) {
   ch.samplesSinceFFT++;
 }
 
-// ============================================================
 // Detection helpers
-// ============================================================
 
 // Returns how far x is above the baseline (before updating it), then moves
 // the baseline toward x: quickly when x is lower, very slowly when higher.
@@ -248,9 +240,7 @@ float rampScore(float x, float low, float high) {
   return r;
 }
 
-// ============================================================
 // FFT + activity detection for one channel
-// ============================================================
 void analyzeChannel(Channel &ch) {
 
   // Chronological copy of the circular buffer
@@ -321,9 +311,7 @@ void analyzeChannel(Channel &ch) {
   ch.lastActivity = activity;
 }
 
-// ============================================================
 // Setup
-// ============================================================
 void setup() {
 
   Serial.begin(115200);
@@ -367,9 +355,7 @@ void setup() {
   nextSampleUs = micros() + SAMPLE_INTERVAL_US;
 }
 
-// ============================================================
-// Main loop
-// ============================================================
+
 void loop() {
 
   uint32_t now = micros();
